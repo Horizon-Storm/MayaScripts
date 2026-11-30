@@ -7,8 +7,9 @@ import maya.cmds as cmds
 
 
 def show_preferred_angle_dialog():
-    # Collect selected joints; the long names avoid ambiguity in nested hierarchies.
-    joints = cmds.ls(selection=True, type="joint", long=True) or []
+    # Keep selected joints only; IK effectors and other node types are ignored.
+    selection = cmds.ls(selection=True, long=True) or []
+    joints = [item for item in selection if cmds.nodeType(item) == "joint"]
     if not joints:
         # Stop and notify the user if there are no selected joints.
         cmds.warning("Select one or more joints before running this script.")
