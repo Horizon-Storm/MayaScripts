@@ -172,10 +172,61 @@ def _find_parent_curve_control(node):
     return []
 
 
+def _find_ik_pull_vector_controls(handle):
+    """Find transform targets connected through an IK pole-vector constraint."""
+    constraints = cmds.listConnections(
+        handle,
+        source=True,
+        destination=False,
+        type="poleVectorConstraint",
+    ) or []
+    controls = []
+
+    for constraint in constraints:
+        targets = cmds.poleVectorConstraint(
+            constraint,
+            query=True,
+            targetList=True,
+        ) or []
+        for target in targets:
+            matches = cmds.ls(target, long=True) or [target]
+            controls.extend(
+                node for node in matches
+                if cmds.nodeType(node) == "transform"
+            )
+
+    return list(dict.fromkeys(controls))
+
+
+def _find_fk_control_group(attribute_name):
+    """Find the FK control group named for the chain's IK/FK switch."""
+    suffix = "_IKFK"
+    if not attribute_name.endswith(suffix):
+        return None
+
+    chain_name = attribute_name[:-len(suffix)]
+    group_name = "{}_FK_Ctrl_Grp".format(chain_name)
+    groups = cmds.ls(group_name, type="transform", long=True) or []
+    groups = [
+        group for group in groups
+        if _short_name(group) == group_name
+    ]
+
+    if len(groups) != 1:
+        cmds.warning(
+            "Expected one FK control group named '{}'; found {}.".format(
+                group_name,
+                len(groups),
+            )
+        )
+        return None
+
+    return groups[0]
+
+
 def _find_joint_controls(joint):
-    """Find constraint targets, IK controls, and curve ancestors for a joint."""
+    """Find constraint targets and IK controls that drive a joint."""
     controls = _find_constraint_controls(joint)
-    controls.extend(_find_parent_curve_control(joint))
 
     # IK solvers can drive joints without a constraint directly on the joint.
     for handle in cmds.ls(type="ikHandle", long=True) or []:
@@ -200,6 +251,7 @@ def _find_joint_controls(joint):
         for handle_node in handle_nodes:
             controls.extend(_find_constraint_controls(handle_node))
         controls.extend(_find_parent_curve_control(handle))
+        controls.extend(_find_ik_pull_vector_controls(handle))
 
     return list(dict.fromkeys(controls))
 
@@ -237,13 +289,6 @@ def _get_visibility_group(control):
 
 def _connect_control_visibility(controls, driven_node, source):
     """Connect visibility on each control's usable parent group."""
-    if not controls:
-        warning = "Skipped visibility for '{}': no upstream NURBS-curve control found.".format(
-            _short_name(driven_node)
-        )
-        cmds.warning(warning)
-        return
-
     connected_groups = set()
     for control in controls:
         parent_group = _get_visibility_group(control)
@@ -335,6 +380,7 @@ def create_rk_joint_constraints():
     created = []
     missing = []
     reverse_nodes = {}
+    fk_visibility_attributes = set()
 
     for rk_joint in rk_joints:
         rk_name = _short_name(rk_joint)
@@ -367,7 +413,6 @@ def create_rk_joint_constraints():
         fk_joint = fk_matches[0]
         # Capture visibility drivers before the new constraints alter the RK graph.
         ik_controls = _find_joint_controls(ik_joint)
-        fk_controls = _find_joint_controls(fk_joint)
         rk_controls = _find_joint_controls(rk_joint)
         attribute_name = _switch_attribute_name(rk_name)
 
@@ -424,8 +469,24 @@ def create_rk_joint_constraints():
 
         # IK is visible at 0; FK and RK groups are visible at 1.
         _connect_control_visibility(ik_controls, ik_joint, reverse_output)
-        _connect_control_visibility(fk_controls, fk_joint, switch_attribute)
         _connect_control_visibility(rk_controls, rk_joint, switch_attribute)
+        if attribute_name not in fk_visibility_attributes:
+            fk_group = _find_fk_control_group(attribute_name)
+            if fk_group:
+                visibility_plug = "{}.visibility".format(fk_group)
+                if cmds.getAttr(visibility_plug, lock=True):
+                    cmds.warning(
+                        "FK control group visibility is locked: '{}'.".format(
+                            fk_group
+                        )
+                    )
+                else:
+                    cmds.connectAttr(
+                        switch_attribute,
+                        visibility_plug,
+                        force=True,
+                    )
+            fk_visibility_attributes.add(attribute_name)
 
         # 0.0 selects IK, 1.0 selects FK, and intermediate values blend.
         cmds.connectAttr(
