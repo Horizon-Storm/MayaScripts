@@ -11,14 +11,14 @@ attributes = ("rotateX", "rotateY", "rotateZ")
 # Each tuple contains a frame number and the X, Y, and Z rotation values at that frame.
 events = [
     (0,  (0,   0,   0)),
-    (10, (20,  0,   0)),
-    (20, (-20, 0,   0)),
+    (10, (40,  0,   0)),
+    (20, (-40, 0,   0)),
     (30, (0,   0,   0)),
-    (40, (0,  20,   0)),
-    (50, (0, -20,   0)),
+    (40, (0,  40,   0)),
+    (50, (0, -40,   0)),
     (60, (0,   0,   0)),
-    (70, (0,   0,  20)),
-    (80, (0,   0, -20)),
+    (70, (0,   0,  40)),
+    (80, (0,   0, -40)),
     (90, (0,   0,   0)),
 ]
 
@@ -37,7 +37,7 @@ attributes = ("translateX", "translateY", "translateZ")
 # Note: these values change translateY at frame 100, not translateX.
 events_after_90 = [
     (90, (0, 0, 0)),
-    (100, (0, 2, 0)),
+    (100, (1, 0, 0)),
     (110, (0, 0, 0)),
 ]
 

@@ -163,8 +163,9 @@ def _find_parent_curve_control(node):
 
 
 def _find_joint_controls(joint):
-    """Find constraint targets and IK controls that drive a joint."""
+    """Find constraint targets, IK controls, and curve ancestors for a joint."""
     controls = _find_constraint_controls(joint)
+    controls.extend(_find_parent_curve_control(joint))
 
     # IK solvers can drive joints without a constraint directly on the joint.
     for handle in cmds.ls(type="ikHandle", long=True) or []:
