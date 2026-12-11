@@ -1,5 +1,6 @@
 
 import maya.cmds as cmds
+import maya.mel as mel
 import re
 
 SOURCE_DATA = {}
@@ -13,6 +14,140 @@ def get_skin_cluster(mesh):
         if clusters:
             return clusters[0]
     return None
+
+
+def get_ngskin_layers(skin):
+    if not mel.eval('exists "ngst2Layers"'):
+        return None
+
+    try:
+        from ngSkinTools2 import api as ngst_api
+    except ImportError as error:
+        raise RuntimeError(
+            "ngSkinTools is loaded, but its Python API could not be imported: "
+            "{}".format(error)
+        )
+
+    layers = ngst_api.Layers(skin)
+    return layers if layers.is_enabled() else None
+
+
+def get_ngskin_influences(skin, layers):
+    skin_influences = cmds.skinCluster(
+        skin, query=True, influence=True
+    ) or []
+    layer_influences = layers.list_influences()
+    result = {}
+    used_indices = set()
+
+    for joint in skin_influences:
+        long_names = cmds.ls(joint, long=True) or []
+        exact_matches = [
+            influence for influence in layer_influences
+            if joint in (influence.path, influence.name)
+            or any(
+                name in (influence.path, influence.name)
+                for name in long_names
+            )
+        ]
+        matches = exact_matches
+
+        if not matches:
+            joint_leaf = joint.rsplit("|", 1)[-1]
+            matches = [
+                influence for influence in layer_influences
+                if joint_leaf in [
+                    name.rsplit("|", 1)[-1]
+                    for name in (influence.path, influence.name)
+                    if name
+                ]
+            ]
+
+        if len(matches) != 1:
+            raise RuntimeError(
+                "Could not uniquely match skinCluster influence '{}' to "
+                "ngSkinTools influences.".format(joint)
+            )
+
+        logical_index = matches[0].logicalIndex
+        if logical_index is None or logical_index in used_indices:
+            raise RuntimeError(
+                "ngSkinTools returned an invalid or duplicate influence "
+                "index for '{}'.".format(joint)
+            )
+        used_indices.add(logical_index)
+        result[joint] = matches[0]
+
+    return result
+
+
+def get_layer_weight_buffer(layer, influence_index, vertex_count):
+    weights = layer.get_weights(influence_index)
+    if not weights:
+        return [0.0] * vertex_count
+    if len(weights) != vertex_count:
+        raise RuntimeError(
+            "ngSkinTools returned {} weights; expected {} vertices."
+            .format(len(weights), vertex_count)
+        )
+    return [float(weight) for weight in weights]
+
+
+def apply_ngskin_layer_weights(
+    layer, influence_map, transfer_data, vertex_count
+):
+    expected_by_vertex = {}
+    for vertex, weights in transfer_data:
+        vertex_index = int(vertex.rsplit("[", 1)[1][:-1])
+        expected_by_vertex[vertex_index] = {
+            influence_map[joint].logicalIndex: weight
+            for joint, weight in weights
+        }
+
+    updated_buffers = {}
+    for influence in influence_map.values():
+        influence_index = influence.logicalIndex
+        if influence_index not in updated_buffers:
+            updated_buffers[influence_index] = get_layer_weight_buffer(
+                layer, influence_index, vertex_count
+            )
+
+    changed_buffers = []
+    for influence_index, buffer in updated_buffers.items():
+        updated = list(buffer)
+        for vertex_index, expected_weights in expected_by_vertex.items():
+            if vertex_index >= vertex_count:
+                raise RuntimeError(
+                    "Vertex index {} is outside the ngSkinTools weight buffer."
+                    .format(vertex_index)
+                )
+            updated[vertex_index] = expected_weights.get(influence_index, 0.0)
+
+        if any(
+            abs(updated[index] - buffer[index]) > 0.000001
+            for index in expected_by_vertex
+        ):
+            layer.set_weights(influence_index, updated)
+            changed_buffers.append(influence_index)
+
+    for influence_index in updated_buffers:
+        actual = get_layer_weight_buffer(layer, influence_index, vertex_count)
+        for vertex_index, expected_weights in expected_by_vertex.items():
+            expected = expected_weights.get(influence_index, 0.0)
+            if abs(actual[vertex_index] - expected) > 0.0001:
+                raise RuntimeError(
+                    "ngSkinTools did not store the expected weight for "
+                    "influence index {} on vertex {}. Expected: {:.6f}; "
+                    "found: {:.6f}."
+                    .format(
+                        influence_index,
+                        vertex_index,
+                        expected,
+                        actual[vertex_index]
+                    )
+                )
+
+    return len(changed_buffers)
 
 
 def get_selected_vertices():
@@ -91,23 +226,57 @@ def capture_source(*args):
         if not skin:
             raise RuntimeError("Could not find the existing skinCluster.")
 
-        influences = cmds.skinCluster(
-            skin, query=True, influence=True
-        ) or []
+        ng_layers = get_ngskin_layers(skin)
+        ng_layer_data = None
 
-        weights = []
-
-        for vertex in vertices:
-            vertex_weights = {}
-
-            for joint in influences:
-                value = cmds.skinPercent(
-                    skin, vertex, query=True, transform=joint
+        if ng_layers:
+            ng_layer = ng_layers.current_layer()
+            if not ng_layer:
+                raise RuntimeError(
+                    "ngSkinTools layers are enabled, but there is no active "
+                    "layer. Select a layer in ngSkinTools and try again."
                 )
-                if value > 0.000001:
-                    vertex_weights[joint] = value
 
-            weights.append(vertex_weights)
+            influences = get_ngskin_influences(skin, ng_layers)
+            vertex_count = int(cmds.polyEvaluate(mesh, vertex=True))
+            weight_buffers = {
+                joint: get_layer_weight_buffer(
+                    ng_layer, influence.logicalIndex, vertex_count
+                )
+                for joint, influence in influences.items()
+            }
+
+            weights = []
+            for vertex in vertices:
+                vertex_index = int(vertex.rsplit("[", 1)[1][:-1])
+                vertex_weights = {
+                    joint: buffer[vertex_index]
+                    for joint, buffer in weight_buffers.items()
+                    if buffer[vertex_index] > 0.000001
+                }
+                weights.append(vertex_weights)
+
+            ng_layer_data = {
+                "id": ng_layer.id,
+                "name": ng_layer.name
+            }
+        else:
+            influences = cmds.skinCluster(
+                skin, query=True, influence=True
+            ) or []
+
+            weights = []
+            for vertex in vertices:
+                vertex_weights = {}
+
+                for joint in influences:
+                    value = cmds.skinPercent(
+                        skin, vertex, query=True, transform=joint
+                    )
+                    if value > 0.000001:
+                        vertex_weights[joint] = value
+
+                weights.append(vertex_weights)
 
         SOURCE_DATA = {
             "mesh": mesh,
@@ -116,19 +285,25 @@ def capture_source(*args):
             "vertices": vertices,
             "faces": faces,
             "weights": weights,
-            "influences": influences
+            "influences": influences,
+            "ng_layer": ng_layer_data
         }
 
+        source_storage = (
+            "ngSkinTools layer '{}'".format(ng_layer_data["name"])
+            if ng_layer_data
+            else "base skinCluster"
+        )
         cmds.text(
             "sourceStatus",
             edit=True,
-            label="Source stored: Leg {} ({} vertices)".format(
-                source_leg, len(vertices)
+            label="Source cached: Leg {} ({} vertices, {})".format(
+                source_leg, len(vertices), source_storage
             ),
             backgroundColor=(0.2, 0.4, 0.2)
         )
 
-        print("Stored source leg:", source_leg)
+        print("Cached source leg:", source_leg, "on", source_storage)
         print("Source vertices:", len(vertices))
 
     except Exception as error:
@@ -182,6 +357,37 @@ def transfer_weights(*args):
 
         skin = SOURCE_DATA["skin"]
         source_leg = SOURCE_DATA["leg"]
+        source_ng_layer = SOURCE_DATA.get("ng_layer")
+        ng_layers = get_ngskin_layers(skin)
+        ng_layer = None
+        ng_influences = None
+
+        if source_ng_layer:
+            if not ng_layers:
+                raise RuntimeError(
+                    "The source was captured from ngSkinTools layer '{}', "
+                    "but ngSkinTools layers are no longer enabled."
+                    .format(source_ng_layer["name"])
+                )
+            ng_layer = next(
+                (
+                    layer for layer in ng_layers.list()
+                    if layer.id == source_ng_layer["id"]
+                ),
+                None
+            )
+            if not ng_layer:
+                raise RuntimeError(
+                    "The source ngSkinTools layer '{}' no longer exists."
+                    .format(source_ng_layer["name"])
+                )
+            ng_influences = get_ngskin_influences(skin, ng_layers)
+        elif ng_layers:
+            raise RuntimeError(
+                "ngSkinTools layers are enabled now, but the source was "
+                "captured from the base skinCluster. Re-capture the source "
+                "with the intended ngSkinTools layer selected."
+            )
 
         available = set(
             cmds.skinCluster(skin, query=True, influence=True) or []
@@ -219,25 +425,83 @@ def transfer_weights(*args):
         cmds.undoInfo(openChunk=True, chunkName="Multi-Leg Weight Transfer")
 
         try:
-            for vertex, weights in transfer_data:
-                cmds.skinPercent(
-                    skin,
-                    vertex,
-                    transformValue=weights,
-                    zeroRemainingInfluences=True,
-                    normalize=True
+            if ng_layer:
+                vertex_count = int(cmds.polyEvaluate(target_mesh, vertex=True))
+                apply_ngskin_layer_weights(
+                    ng_layer,
+                    ng_influences,
+                    transfer_data,
+                    vertex_count
                 )
-        finally:
+            else:
+                for vertex, weights in transfer_data:
+                    cmds.skinPercent(
+                        skin,
+                        vertex,
+                        transformValue=weights,
+                        zeroRemainingInfluences=True,
+                        normalize=True
+                    )
+                for vertex, weights in transfer_data:
+                    for joint, expected_weight in weights:
+                        actual_weight = cmds.skinPercent(
+                            skin, vertex, query=True, transform=joint
+                        )
+                        if abs(float(actual_weight) - expected_weight) > 0.0001:
+                            raise RuntimeError(
+                                "Maya did not store the expected weight for "
+                                "'{}' on '{}'. Expected: {:.6f}; found: {:.6f}. "
+                                "The transfer may be partially applied; undo in "
+                                "Maya if needed."
+                                .format(
+                                    joint,
+                                    vertex,
+                                    expected_weight,
+                                    float(actual_weight)
+                                )
+                            )
+        except Exception:
+            cmds.undoInfo(closeChunk=True)
+            raise
+        else:
             cmds.undoInfo(closeChunk=True)
 
+        transferred_joints = {
+            joint
+            for _, weights in transfer_data
+            for joint, _ in weights
+        }
+        destination_storage = (
+            "ngSkinTools layer '{}'".format(ng_layer.name)
+            if ng_layer
+            else "base skinCluster"
+        )
+
         print(
-            "Transferred Leg {} to Leg {} ({} vertices).".format(
-                source_leg, target_leg, len(target_vertices)
+            "Transferred and verified Leg {} to Leg {} ({} vertices, "
+            "{} joints, {}).".format(
+                source_leg,
+                target_leg,
+                len(target_vertices),
+                len(transferred_joints),
+                destination_storage
             )
         )
 
+        cmds.text(
+            "sourceStatus",
+            edit=True,
+            label="Verified: {} vertices, {} joints, {}".format(
+                len(target_vertices), len(transferred_joints),
+                destination_storage
+            ),
+            backgroundColor=(0.2, 0.4, 0.2)
+        )
+
         cmds.inViewMessage(
-            amg="Multi-Leg weights transferred successfully!",
+            amg="Multi-Leg weights transferred and verified on {}!".format(
+                destination_storage
+            ),
             pos="midCenter",
             fade=True
         )
