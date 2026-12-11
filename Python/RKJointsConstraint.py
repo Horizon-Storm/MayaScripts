@@ -125,10 +125,11 @@ def _find_constraint_controls(node, visited=None):
             destination=False,
         ) or []
         for target in targets:
-            if cmds.nodeType(target) not in ("transform", "joint"):
+            target_type = cmds.nodeType(target)
+            if target_type not in ("transform", "joint"):
                 continue
 
-            if _has_nurbs_curve(target):
+            if target_type == "transform" and _has_nurbs_curve(target):
                 controls.append(target)
             else:
                 controls.extend(_find_constraint_controls(target, visited))
@@ -138,6 +139,9 @@ def _find_constraint_controls(node, visited=None):
 
 def _has_nurbs_curve(node):
     """Return whether a transform has a visible NURBS-curve shape."""
+    if cmds.nodeType(node) != "transform":
+        return False
+
     shapes = cmds.listRelatives(
         node,
         shapes=True,
@@ -149,9 +153,15 @@ def _has_nurbs_curve(node):
 
 def _find_parent_curve_control(node):
     """Find the nearest NURBS-curve control above a DAG node."""
-    current = node
+    parents = cmds.listRelatives(
+        node,
+        parent=True,
+        fullPath=True,
+    ) or []
+    current = parents[0] if parents else None
+
     while current:
-        if _has_nurbs_curve(current):
+        if cmds.nodeType(current) == "transform" and _has_nurbs_curve(current):
             return [current]
         parents = cmds.listRelatives(
             current,
@@ -210,6 +220,7 @@ def _get_visibility_group(control):
         visibility = "{}.visibility".format(group)
         if (
             "offset" not in _short_name(group).lower()
+            and not _has_nurbs_curve(group)
             and not cmds.getAttr(visibility, lock=True)
         ):
             return group
